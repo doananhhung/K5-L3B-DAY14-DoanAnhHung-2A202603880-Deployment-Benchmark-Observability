@@ -200,6 +200,64 @@ X-XSS-Protection: 1; mode=block
 
 ---
 
+## Part 3: Cloud Deployment
+
+### Exercise 3.1 / 3.2: Deploy Agent Part 6 lên Render
+
+Triển khai trực tiếp Production Agent trong [06-lab-complete](./06-lab-complete) lên **Render** (Web Service `Docker`, `Root Directory: 06-lab-complete`, region `Singapore`) kèm dịch vụ **Render Key Value (Redis)** cùng region, thiết lập toàn bộ biến cấu hình và `AGENT_API_KEY` trên Render Dashboard.
+
+- **Public URL:** https://k5-l3b-day14-doananhhung-2a202603880.onrender.com
+- **Chi tiết triển khai & lệnh test:** [DEPLOYMENT.md](./DEPLOYMENT.md)
+- **Ảnh minh chứng:** [dashboard.png](./screenshots/dashboard.png) · [running.png](./screenshots/running.png) · [test.png](./screenshots/test.png)
+
+Kết quả kiểm chứng thực tế trên Public URL:
+
+```http
+$ curl -sS -i https://k5-l3b-day14-doananhhung-2a202603880.onrender.com/health
+HTTP/1.1 200 OK
+{"status":"ok","environment":"production","uptime_seconds":110.6}
+
+$ curl -sS -i https://k5-l3b-day14-doananhhung-2a202603880.onrender.com/ready
+HTTP/1.1 200 OK
+{"status":"ready"}
+
+$ curl -sS -i -X POST https://k5-l3b-day14-doananhhung-2a202603880.onrender.com/ask \
+    -H "Content-Type: application/json" -d '{"question":"Hello"}'
+HTTP/1.1 401 Unauthorized
+{"detail":"Invalid or missing API key"}
+
+$ curl -sS -i -X POST https://k5-l3b-day14-doananhhung-2a202603880.onrender.com/ask \
+    -H "Content-Type: application/json" -H "X-API-Key: <MASKED>" -d '{"user_id":"test","question":"Hello"}'
+HTTP/1.1 200 OK
+{"question":"Hello","answer":"Đây là câu trả lời từ AI agent (mock). Trong production, đây sẽ là response từ OpenAI/Anthropic.","usage":{"input_tokens":2,"output_tokens":34,"cost_usd":2.07e-05}}
+```
+
+---
+
+### So sánh `railway.toml` và `render.yaml`
+
+Đối chiếu [03-cloud-deployment/railway/railway.toml](./03-cloud-deployment/railway/railway.toml) với [06-lab-complete/render.yaml](./06-lab-complete/render.yaml):
+
+| Tiêu chí | `railway.toml` (Railway) | `render.yaml` (Render Blueprint) | Ý nghĩa / Lý do khác biệt |
+| :--- | :--- | :--- | :--- |
+| **Định dạng & phạm vi** | TOML, khai báo cấu hình cho **1 service** duy nhất (`[build]`, `[deploy]`). | YAML, chuẩn Infrastructure-as-Code mô tả **cả stack nhiều service** (`services:` gồm cả `web` và `redis`/database). | Render Blueprint cho phép version-control cả ứng dụng lẫn Redis cùng lúc; Railway thường tạo thêm plugin Redis qua UI/CLI. |
+| **Cơ chế build** | Chọn `builder = "DOCKERFILE"` hoặc `"NIXPACKS"` trong `[build]`. | Khai báo `runtime: docker` (kèm `rootDir`, `dockerfilePath`) hoặc `runtime: python` (`buildCommand`, `startCommand`). | `render.yaml` kiểm soát rõ `rootDir` và đường dẫn Dockerfile trong monorepo có nhiều thư mục con. |
+| **Health check & Restart** | `healthcheckPath = "/health"`, `healthcheckTimeout = 30`, `restartPolicyType = "ON_FAILURE"`, `restartPolicyMaxRetries = 3`. | `healthCheckPath: /health`, kết hợp `autoDeploy: true`, `plan`, `region`. | Cả hai đều dùng `/health` làm zero-downtime healthcheck trước khi chuyển traffic sang bản mới; Railway cho chỉnh chi tiết retry policy ngay trong file. |
+| **Quản lý biến môi trường & Secret** | Không khai báo danh sách env/secret trong `railway.toml`; đặt qua `railway variables set` hoặc Dashboard. | Khai báo trực tiếp `envVars:` với `value`, `sync: false` (nhập tay trên dashboard), `generateValue: true` (tự sinh random), hoặc `fromService` để nối tự động `REDIS_URL`. | `render.yaml` giúp tài liệu hóa đầy đủ schema biến môi trường và tự động liên kết connection string giữa Web Service và Redis mà không lộ secret trong Git. |
+
+---
+
+### Exercise 3.3: Phân tích CI/CD Pipeline trên GCP Cloud Run
+
+Đọc [03-cloud-deployment/production-cloud-run/cloudbuild.yaml](./03-cloud-deployment/production-cloud-run/cloudbuild.yaml) và [03-cloud-deployment/production-cloud-run/service.yaml](./03-cloud-deployment/production-cloud-run/service.yaml):
+
+1. **Bước 1 (`test`):** Dùng image `python:3.11-slim` cài dependencies và chạy `pytest tests/ -v --tb=short`; nếu test fail thì dừng toàn bộ pipeline, không build hay deploy.
+2. **Bước 2 (`build`, `waitFor: [test]`):** Dùng `gcr.io/cloud-builders/docker` build Docker image gắn hai tag (`$COMMIT_SHA` để truy vết từng bản phát hành và `latest`) kèm `--cache-from` tận dụng layer cache.
+3. **Bước 3 (`push`, `waitFor: [build]`):** Đẩy toàn bộ tag image lên Container Registry (`gcr.io/$PROJECT_ID/ai-agent`).
+4. **Bước 4 (`deploy`, `waitFor: [push]`):** Dùng `gcloud run deploy` triển khai đúng image theo `$COMMIT_SHA` lên Cloud Run (`asia-southeast1`, `min-instances=1` tránh cold start, `max-instances=10`, `512Mi` RAM / `1` vCPU, timeout `60s`), đọc secret từ **Google Secret Manager** (`--set-secrets`) thay vì hardcode. Tệp `service.yaml` (chuẩn Knative) còn khai báo tường minh `containerConcurrency: 80`, `livenessProbe` (`/health`) và `startupProbe` (`/ready`).
+
+---
+
 ## Part 4: API Security
 
 ### Exercise 4.1: API Key Authentication (`develop`)
@@ -501,3 +559,5 @@ Một số chỉ số đo thực tế từ lần chạy kiểm chứng:
 | CP3 | Hỗ trợ chạy thực nghiệm API Key, JWT, vòng lặp Rate Limit và tổng hợp thiết kế Cost Guard Redis cho Part 4. | Lưu ý endpoint thật là `POST /auth/token` với `student/demo123`, phát hiện lần đầu port 8000 còn giữ bởi reloader của bản `develop` nên đã tắt sạch trước khi chạy bản `production`. | Đã chạy kiểm chứng đầy đủ các mã `401`, `403`, `200`, `429` (Request #11) và `/me/usage` thực tế, che toàn bộ JWT token trước khi lưu vào `MISSION_ANSWERS.md`. |
 | CP4 | Hỗ trợ kiểm chứng health/readiness, graceful shutdown `SIGTERM` và chạy stack scale 3 instance ở Part 5. | Thiết kế kịch bản chạy bản `develop` gửi `kill -TERM`, chạy stack `production` với `-p k5-day14-scaling --scale agent=3` và đối chiếu header `X-Served-By` của Nginx. | Đã chạy thực tế `test_stateless.py` xác nhận cả 3 instance (`instance-ecc8ed`, `instance-654df0`, `instance-887398`) đều nhận traffic và giữ đủ 10 messages trong Redis, sau đó `down -v` và xóa `.env.local`. |
 | CP5 | Thiết kế và triển khai các module trong `06-lab-complete/` (`config`, `redis_client`, `auth`, `rate_limiter`, `cost_guard`, `main`, `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `render.yaml`) theo hợp đồng 12 tiêu chí. | Triển khai sliding-window Lua script trên Redis, cost guard Redis `INCRBYFLOAT`, JSON logger, lifespan graceful shutdown và multi-stage Dockerfile `/opt/venv` với `exec uvicorn`. | Chạy trực tiếp `python check_production_ready.py` đầy đủ trong WSL2 (có Docker) đạt `PASS 12/12` (`42/42 checks passed`, image `273 MB`, `docker stop` `0.8s`), kiểm tra riêng `docker compose up` và lỗi `422` đầu vào sai, không sửa `check_production_ready.py`. |
+| CP6 | Hướng dẫn deploy `06-lab-complete/` kèm Redis lên Render, chẩn đoán lỗi build `go.mod not found` và tổng hợp tài liệu Part 3. | Phát hiện Render đang build nhầm `Dockerfile` Go ở gốc repo do chưa cấu hình `Root Directory: 06-lab-complete`; tạo `DEPLOYMENT.md`, bảng so sánh `railway.toml` vs `render.yaml` và phân tích CI/CD Cloud Run. | Tự cấu hình `Root Directory: 06-lab-complete`, tạo Render Key Value (Redis) và đặt biến môi trường trên Render Dashboard; xác minh thực tế Public URL trả `200` (`/health`, `/ready`), `401` (`/ask` không key) và chạy `check_production_ready.py --public-url`. |
+| CP7–CP8 | Hỗ trợ bổ sung Histogram `agent_question_length_chars`, sửa `KNOWLEDGE_BASE`, viết workflow `.github/workflows/eval.yml`, chẩn đoán lỗi `ModuleNotFoundError: uvicorn` trong `production/Dockerfile` và tổng hợp báo cáo Part 7. | Phát hiện thiếu `ENV PYTHONUSERBASE=/home/agent/.local` trong `production/Dockerfile` và lưu ý `--no-deps` khi chạy Locust headless để không bị Compose đặt lại `replicas: 2`; hướng dẫn kịch bản chaos để kích hoạt đồng thời 4 alert firing trên Prometheus. | Chạy kiểm chứng thực tế toàn bộ 10 file JSON (`reports/`), eval v2 đạt `23/23` (`100%`, `0` regression), `promtool test rules` (`SUCCESS`), Locust headless 2 phút cho `scale=1` và `scale=3` (`benchmark-results/`), đối chiếu `trace_id` giữa Jaeger và log JSON, chụp đủ 4 ảnh Part 7 và dọn sạch stack (`down -v`). |
